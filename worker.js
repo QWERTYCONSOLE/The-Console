@@ -160,6 +160,27 @@ const REPEAT_WINDOW_MS = 5 * 60 * 1000; // "same message twice" = identical mess
 const BAN_BY_IP = true;                 // set false if shared networks (schools) are catching innocent users
 const BAN_BY_FP = true;                 // also ban the browser fingerprint hash
 const TZ = "America/Los_Angeles";       // days reset and bans end at midnight Pacific
+
+// --- Compiled languages (rust?, c?, cpp?, cs?, java?, go?, and the `edit` editor) ---
+const COMPILE_DAILY_LIMIT = 30;         // runs per day, per device
+const COMPILE_IP_DAILY_CAP = 100;       // backstop against rotating device IDs
+const MAX_CODE_CHARS = 20000;           // max source size
+const MAX_INPUT_CHARS = 2000;           // max stdin
+const MAX_OUTPUT_CHARS = 20000;         // output sent back to the terminal
+const COMPILE_PRIMARY_TIMEOUT_MS = 25000;
+const COMPILE_BACKUP_TIMEOUT_MS = 20000;
+const ONLINECOMPILER_URL = "https://api.onlinecompiler.io/api/run-code-sync/";
+// compiler ids from https://onlinecompiler.io/languages — bump these when it moves to a newer version
+const ONLINECOMPILER_IDS = {
+  c: "gcc-15", cpp: "g++-15", rust: "rust-1.93", cs: "dotnet-csharp-10", java: "openjdk-25", go: "go-1.26",
+};
+// backup: Wandbox (free, no key). The exact compiler name is looked up from its list, so nothing is hardcoded.
+const WANDBOX_URL = "https://wandbox.org/api";
+const WANDBOX_LANGS = {
+  c: { language: "C", prefer: /^gcc/ }, cpp: { language: "C++", prefer: /^gcc/ }, rust: { language: "Rust", prefer: /^rust/ },
+  cs: { language: "C#", prefer: /^(mono|dotnet)/ }, java: { language: "Java", prefer: /^openjdk/ }, go: { language: "Go", prefer: /^go/ },
+};
+const ALLOWED_ORIGIN_HOSTS = ["the-console.pages.dev", "localhost", "127.0.0.1"]; // plus *.the-console.pages.dev previews
 const PROVIDER_KEYS = [
   "openai", "nvidia/nemotron-3.5-super-vl:free", "recursive/flint-v1.0:free",
   "groq-120b", "groq-20b", "groq-safety", "cloudflare-ai",
@@ -261,7 +282,11 @@ export class Limiter {
 
   async fetch(request) {
     const body = await request.json();
-    const out = new URL(request.url).pathname === "/refund" ? this.refund(body) : this.check(body);
+    const path = new URL(request.url).pathname;
+    const out = path === "/refund" ? this.refund(body)
+      : path === "/quota" ? this.quota(body)
+      : path === "/unquota" ? this.unquota(body)
+      : this.check(body);
     return new Response(JSON.stringify(out), { headers: { "Content-Type": "application/json" } });
   }
 
@@ -334,6 +359,175 @@ export class Limiter {
     this.sql.exec("DELETE FROM last WHERE id = ? AND msg = ?", did || ip, msg);
     return { ok: true };
   }
+
+  // Plain daily counter for code runs. Unlike check(), running the same code twice is normal here, so there is
+  // no repeat-message ban. Existing bans still apply. `kind` is the counter name, e.g. "compile".
+  quota({ ip, did, fp, kind, cap, ipCap }, now = Date.now()) {
+    const day = laDay(now);
+    this.sql.exec("DELETE FROM bans WHERE until <= ?", now);
+    this.sql.exec("DELETE FROM usage WHERE day <> ?", day);
+
+    const lookup = [did, fp, ip].filter(Boolean);
+    const ph = lookup.map(() => "?").join(",");
+    const b = this.all(`SELECT MAX(until) AS until FROM bans WHERE id IN (${ph}) AND until > ?`, ...lookup, now)[0];
+    if (b && b.until) { this.writeBans({ ip, did, fp }, b.until); return { ok: false, reason: "banned", until: b.until }; }
+
+    const idCaps = did ? [[did, cap], [ip, ipCap]] : [[ip, cap]];
+    const counts = new Map(idCaps.map(([id]) => [id, this.usageFor(id, day)]));
+    if (idCaps.some(([id, c]) => (counts.get(id)[kind] || 0) >= c)) return { ok: false, reason: "daily", resetAt: laMidnightAfter(now, 1) };
+    for (const [id] of idCaps) {
+      const c = counts.get(id);
+      c[kind] = (c[kind] || 0) + 1;
+      this.sql.exec("INSERT OR REPLACE INTO usage (id, day, counts) VALUES (?, ?, ?)", id, day, JSON.stringify(c));
+    }
+    return { ok: true, remaining: Math.max(0, cap - (counts.get(idCaps[0][0])[kind] || 0)) };
+  }
+
+  // The run never reached a compiler (our backends were down): give the run back.
+  unquota({ ip, did, kind }, now = Date.now()) {
+    const day = laDay(now);
+    for (const id of (did ? [did, ip] : [ip])) {
+      const c = this.usageFor(id, day);
+      if (c[kind] > 0) c[kind]--;
+      this.sql.exec("INSERT OR REPLACE INTO usage (id, day, counts) VALUES (?, ?, ?)", id, day, JSON.stringify(c));
+    }
+    return { ok: true };
+  }
+}
+
+// ---------------- Compile route ----------------
+function originAllowed(origin) {
+  if (!origin) return false;
+  try {
+    const h = new URL(origin).hostname;
+    return ALLOWED_ORIGIN_HOSTS.includes(h) || h.endsWith(".the-console.pages.dev");
+  } catch (e) { return false; }
+}
+
+function cleanOutput(s) {
+  s = String(s == null ? "" : s).replace(/\u0000/g, "");
+  return s.length > MAX_OUTPUT_CHARS ? s.slice(0, MAX_OUTPUT_CHARS) + "\n[output truncated]" : s;
+}
+
+function cmpVersion(a, b) {
+  const pa = String(a || "").match(/\d+/g) || [], pb = String(b || "").match(/\d+/g) || [];
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const d = (+pa[i] || 0) - (+pb[i] || 0);
+    if (d) return d;
+  }
+  return 0;
+}
+
+// Main compiler: onlinecompiler.io. { ok, output | error } = the code ran (or failed to compile); { retry } = service problem, use the backup.
+async function runOnlineCompiler(env, lang, code, input) {
+  if (!env.ONLINECOMPILER_API_KEY) return { retry: "no API key set" };
+  let res;
+  try {
+    res = await fetchWithTimeout(ONLINECOMPILER_URL, {
+      method: "POST",
+      headers: { "Authorization": env.ONLINECOMPILER_API_KEY, "Content-Type": "application/json" },
+      body: JSON.stringify({ compiler: ONLINECOMPILER_IDS[lang], code, ...(input ? { input } : {}) }),
+    }, COMPILE_PRIMARY_TIMEOUT_MS);
+  } catch (e) { return { retry: "unreachable" }; }
+  if (!res.ok) return { retry: "HTTP " + res.status }; // 429/503 (busy), 401/403 (bad key), 400 (unknown compiler id) -> backup
+  const data = await res.json().catch(() => null);
+  if (!data || typeof data !== "object") return { retry: "bad response" };
+  if (data.status === "success") {
+    const extra = data.error ? "\n" + data.error : "";
+    return { ok: true, output: cleanOutput((data.output || "") + extra) };
+  }
+  const text = [data.output, data.error].filter(Boolean).join("\n").trim();
+  const exit = typeof data.exit_code === "number" && data.exit_code !== 0 ? `\n[exit code ${data.exit_code}]` : "";
+  return { ok: false, error: cleanOutput((text || `Run failed (${data.status || "unknown"})`) + exit) };
+}
+
+let wandboxList = null, wandboxListAt = 0;
+async function wandboxCompiler(lang) {
+  if (!wandboxList || Date.now() - wandboxListAt > 3600000) {
+    const res = await fetchWithTimeout(WANDBOX_URL + "/list.json", {}, 8000);
+    if (!res.ok) throw new Error("list HTTP " + res.status);
+    wandboxList = await res.json();
+    wandboxListAt = Date.now();
+  }
+  const want = WANDBOX_LANGS[lang];
+  let c = (Array.isArray(wandboxList) ? wandboxList : []).filter(x => x && x.language === want.language && !/head|git|trunk|latest|snapshot/i.test(x.name || ""));
+  const pref = c.filter(x => want.prefer.test(x.name));
+  if (pref.length) c = pref;
+  if (!c.length) return null;
+  c.sort((a, b) => cmpVersion(a.version, b.version));
+  return c[c.length - 1].name;
+}
+
+// Backup compiler: Wandbox.
+async function runWandbox(lang, code, input) {
+  let compiler;
+  try { compiler = await wandboxCompiler(lang); } catch (e) { return { retry: "list failed" }; }
+  if (!compiler) return { retry: "no compiler for " + lang };
+  let res;
+  try {
+    res = await fetchWithTimeout(WANDBOX_URL + "/compile.json", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ compiler, code, stdin: input || "", save: false }),
+    }, COMPILE_BACKUP_TIMEOUT_MS);
+  } catch (e) { return { retry: "unreachable" }; }
+  if (!res.ok) return { retry: "HTTP " + res.status };
+  const d = await res.json().catch(() => null);
+  if (!d || typeof d !== "object") return { retry: "bad response" };
+  const prog = d.program_message != null ? d.program_message : [d.program_output, d.program_error].filter(Boolean).join("\n");
+  if (String(d.status) === "0" && !d.compiler_error) return { ok: true, output: cleanOutput(prog) };
+  const text = [d.compiler_error || d.compiler_message, prog].filter(Boolean).join("\n").trim();
+  return { ok: false, error: cleanOutput(text || "Run failed") };
+}
+
+async function handleCompile(request, env) {
+  if (request.method !== "POST") return json({ success: false, error: "Method not allowed" }, 405);
+  if (!originAllowed(request.headers.get("Origin"))) return json({ success: false, error: "Compiling is only available from The Console website." }, 403);
+
+  const raw = await request.text();
+  if (raw.length > (MAX_CODE_CHARS + MAX_INPUT_CHARS) * 2 + 2000) return json({ success: false, error: `Code too long (max ${MAX_CODE_CHARS} characters).` }, 413);
+  let body; try { body = JSON.parse(raw); } catch (e) { return json({ success: false, error: "Bad request." }, 400); }
+
+  const lang = typeof body.language === "string" ? body.language.toLowerCase() : "";
+  if (!Object.prototype.hasOwnProperty.call(ONLINECOMPILER_IDS, lang)) return json({ success: false, error: "Unsupported language. Use rust, c, cpp, cs, java or go." }, 400);
+  const code = typeof body.code === "string" ? body.code : "";
+  const input = typeof body.input === "string" ? body.input : "";
+  if (!code.trim()) return json({ success: false, error: "No code to run." }, 400);
+  if (code.length > MAX_CODE_CHARS) return json({ success: false, error: `Code too long (max ${MAX_CODE_CHARS} characters).` }, 413);
+  if (input.length > MAX_INPUT_CHARS) return json({ success: false, error: `Input too long (max ${MAX_INPUT_CHARS} characters).` }, 413);
+
+  // --- daily quota (the creator is exempt) ---
+  let ids = null, remaining = null;
+  if (!(await verifyCreatorToken(env, body.token))) {
+    if (!env.LIMITER) return json({ success: false, error: "Compiling is temporarily unavailable (rate limiter not configured)." }, 503);
+    const salt = env.LIMITER_SALT || "console-default-salt";
+    const did = /^[0-9a-f-]{16,64}$/i.test(body.did || "") ? String(body.did).toLowerCase() : null;
+    const fp = /^[0-9a-f]{16,64}$/i.test(body.fp || "") ? String(body.fp).toLowerCase() : null;
+    ids = {
+      ip: await hashId("ip", ipKey(request.headers.get("CF-Connecting-IP")) || "unknown", salt),
+      did: did ? await hashId("did", did, salt) : null,
+      fp: fp ? await hashId("fp", fp, salt) : null,
+    };
+    let v;
+    try { v = await limiterCall(env, "/quota", { ...ids, kind: "compile", cap: COMPILE_DAILY_LIMIT, ipCap: COMPILE_IP_DAILY_CAP }); }
+    catch (e) { return json({ success: false, error: "Compiler is busy right now. Try again in a minute." }, 503); }
+    if (!v.ok) {
+      if (v.reason === "daily") return json({ success: false, error: `Daily limit reached (${COMPILE_DAILY_LIMIT} code runs per day). Resets at midnight Pacific.`, resetAt: v.resetAt }, 429);
+      return json({ success: false, banned: true, error: `You're blocked until ${fmtLA(v.until)} (12:00 AM Pacific).`, until: v.until }, 429);
+    }
+    remaining = v.remaining;
+  }
+
+  let r = await runOnlineCompiler(env, lang, code, input);
+  let via = "onlinecompiler";
+  if (r.retry) { r = await runWandbox(lang, code, input); via = "wandbox"; }
+
+  if (r.retry) { // both services failed: not the user's fault, so give the run back
+    if (ids) { try { await limiterCall(env, "/unquota", { ...ids, kind: "compile" }); } catch (e) {} }
+    return json({ success: false, error: "The compiler services are busy right now. Try again in a minute." }, 503);
+  }
+  if (r.ok) return json({ success: true, output: r.output || "(no output)", remaining, via });
+  return json({ success: false, error: r.error, remaining, via });
 }
 
 export default {
@@ -391,6 +585,8 @@ export default {
         return json(data);
       } catch (e) { return json({ error: "Dictionary fetch failed" }, 500); }
     }
+
+    if (url.pathname === "/compile") return handleCompile(request, env);
 
     if (request.method !== "POST") return json({ success: false, error: "Method not allowed" }, 405);
 

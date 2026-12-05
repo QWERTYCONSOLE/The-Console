@@ -115,6 +115,12 @@
     }
     const clientIds = { did: getDeviceId(), fp: '' };
     computeFingerprint().then(v => { clientIds.fp = v; });
+    // fields every compile request carries so the Worker can count runs per device
+    function compileIdentity() {
+      let token = '';
+      try { token = localStorage.getItem('retro_creator_token') || ''; } catch (e) {}
+      return { did: clientIds.did, fp: clientIds.fp, token: token };
+    }
     
     const SCRIPT_ORIGIN = (function () {
       try {
@@ -1216,10 +1222,10 @@
             const res = await fetch(`${WORKER_URL}/compile`, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
+              body: JSON.stringify(Object.assign({
                 language: langName,
                 code: codeToRun
-              })
+              }, compileIdentity()))
             });
 
             const data = await res.json();
@@ -1373,6 +1379,7 @@
                      ' - ttt ag [width] [height] [win] [slip%] [x|o] (Adjustable game. e.g., "ttt ag 5 9 4 5 x")\n' +
                      ' - *[prompt]* (chat with AI by wrapping prompt in asterisks)\n' +
                      '   AI limits: 10 messages per day per AI, 4000 characters per message.\n' +
+                     '   Code runs (rust?, c?, cpp?, cs?, java?, go?): 30 per day, 20000 characters.\n' +
                      '   Sending the same message twice within 5 minutes gets you blocked from the AI until Monday.\n' +
                      ' - JS? [code] (run live JavaScript directly in browser)\n' +
                      ' - PY? [code] (run live Python via Pyodide)\n' +
@@ -1566,7 +1573,7 @@
               const res = await fetch(`${WORKER_URL}/compile`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ language: lang, code: code })
+                body: JSON.stringify(Object.assign({ language: lang, code: code }, compileIdentity()))
               });
               const data = await res.json();
               
